@@ -1,5 +1,5 @@
-import React from 'react';
-import { Check, Compass, Link2 } from 'lucide-react';
+import React, { useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Compass, Layers, Link2 } from 'lucide-react';
 import {
   COMPONENT_PRESETS,
   isBeamComponentType,
@@ -10,6 +10,16 @@ import {
   TakeoffClassification,
   TakeoffItem,
 } from '../types/takeoff';
+import {
+  BIM_DISCIPLINE_META,
+  BIM_PHASE_META,
+  BimDiscipline,
+  BimElementMetadata,
+  BimLod,
+  BimPhase,
+  BuildingLevel,
+} from '../types/bim';
+import { resolveItemBimMetadata } from '../utils/bimEngine';
 import { ComputedMetrics } from '../utils/geometry';
 
 interface MemberPropertiesCardProps {
@@ -25,12 +35,15 @@ interface MemberPropertiesCardProps {
   onUpdateItemReinforcement: (itemId: string, summary: string) => void;
   onLinkParsedSpec: (itemId: string, spec: ParsedElementSpec) => void;
   onOpenRebarDetail?: (itemId: string) => void;
+  levels?: BuildingLevel[];
+  onUpdateItemBim?: (itemId: string, patch: Partial<BimElementMetadata>) => void;
 }
 
 const CONCRETE_GRADES = ['C20/25', 'C25/30', 'C30/37', 'C35/45', 'C40/50', 'N/A'];
 
 export const MemberPropertiesCard: React.FC<MemberPropertiesCardProps> = ({
   item,
+  classification,
   metrics,
   parsedElements,
   onUpdateItemLabel,
@@ -40,7 +53,11 @@ export const MemberPropertiesCard: React.FC<MemberPropertiesCardProps> = ({
   onUpdateItemReinforcement,
   onLinkParsedSpec,
   onOpenRebarDetail,
+  levels = [],
+  onUpdateItemBim,
 }) => {
+  const [showBimMeta, setShowBimMeta] = useState(false);
+  const resolvedBim = resolveItemBimMetadata(item, classification, levels);
   const selType: StructuralComponentType =
     item.componentType ||
     (item.classificationId === 'cls-beams'
@@ -485,6 +502,134 @@ export const MemberPropertiesCard: React.FC<MemberPropertiesCardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Collapsible BIM / IFC4 Metadata Section */}
+      {onUpdateItemBim && (
+        <div className="pt-1 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={() => setShowBimMeta((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:text-slate-900"
+          >
+            <span className="flex items-center gap-1.5">
+              {showBimMeta ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+              )}
+              <Layers className="w-3.5 h-3.5 text-blue-600" />
+              <span>BIM / IFC4 Properties</span>
+            </span>
+            <span className="font-mono-tabular text-[10px] font-medium text-blue-700">
+              {resolvedBim.ifcClass} · LOD {resolvedBim.lod}
+            </span>
+          </button>
+
+          {showBimMeta && (
+            <div className="mt-2 space-y-1.5 bg-white border border-slate-200 rounded p-2">
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-0.5">Storey / Level</label>
+                  <select
+                    value={resolvedBim.levelId}
+                    onChange={(e) => onUpdateItemBim(item.id, { levelId: e.target.value })}
+                    className="w-full px-1.5 py-1 text-[11px] border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    {levels.length > 0 ? (
+                      levels.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.code} — {l.name} ({l.elevationM.toFixed(1)}m)
+                        </option>
+                      ))
+                    ) : (
+                      <option value={resolvedBim.levelId}>Ground Floor (0.0m)</option>
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-0.5">Discipline</label>
+                  <select
+                    value={resolvedBim.discipline}
+                    onChange={(e) =>
+                      onUpdateItemBim(item.id, { discipline: e.target.value as BimDiscipline })
+                    }
+                    className="w-full px-1.5 py-1 text-[11px] border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    {(Object.keys(BIM_DISCIPLINE_META) as BimDiscipline[]).map((d) => (
+                      <option key={d} value={d}>
+                        {d} — {BIM_DISCIPLINE_META[d].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <div className="col-span-2">
+                  <label className="block text-[10px] text-slate-500 mb-0.5">4D Phase</label>
+                  <select
+                    value={resolvedBim.phase}
+                    onChange={(e) =>
+                      onUpdateItemBim(item.id, { phase: e.target.value as BimPhase })
+                    }
+                    className="w-full px-1.5 py-1 text-[11px] border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    {(Object.keys(BIM_PHASE_META) as BimPhase[]).map((p) => (
+                      <option key={p} value={p}>
+                        {BIM_PHASE_META[p].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-0.5">LOD</label>
+                  <select
+                    value={resolvedBim.lod}
+                    onChange={(e) => onUpdateItemBim(item.id, { lod: e.target.value as BimLod })}
+                    className="w-full px-1 py-1 text-[11px] font-mono-tabular border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    {(['100', '200', '300', '350', '400'] as BimLod[]).map((l) => (
+                      <option key={l} value={l}>
+                        {l}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-0.5">Fire Rating</label>
+                  <input
+                    type="text"
+                    value={resolvedBim.fireRating ?? ''}
+                    placeholder="e.g. REI 90"
+                    onChange={(e) => onUpdateItemBim(item.id, { fireRating: e.target.value })}
+                    className="w-full px-1.5 py-1 text-[11px] border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-0.5">Zone / Sector</label>
+                  <input
+                    type="text"
+                    value={resolvedBim.zone ?? ''}
+                    placeholder="e.g. Block A"
+                    onChange={(e) => onUpdateItemBim(item.id, { zone: e.target.value })}
+                    className="w-full px-1.5 py-1 text-[11px] border border-slate-300 rounded bg-white text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1 border-t border-slate-100 font-mono-tabular">
+                <span className="truncate" title={resolvedBim.ifcGlobalId}>
+                  GUID: {resolvedBim.ifcGlobalId}
+                </span>
+                <span className="shrink-0 ml-2">{resolvedBim.omniClass}</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

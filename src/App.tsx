@@ -126,6 +126,23 @@ import {
 import { createBlankCadSheet } from './utils/cadEdit';
 import { rescaleStructuralGridForScale } from './utils/gridSystem';
 import { computeEurocodeBoq } from './utils/geometry';
+import { BimWorkspace } from './components/BimWorkspace';
+import {
+  BIM_LEVEL_COLORS,
+  BimColorMode,
+  BimElementMetadata,
+  BimProjectSettings,
+  BuildingLevel,
+  DEFAULT_BIM_SETTINGS,
+  DEFAULT_BIM_SETTINGS_KEY,
+  DEFAULT_BUILDING_LEVELS_KEY,
+} from './types/bim';
+import {
+  createDefaultBuildingLevels,
+  reconcileBuildingLevelsWithSheets,
+  runBimClashDetection,
+} from './utils/bimEngine';
+import { downloadIfc4File } from './utils/ifcExport';
 
 const MAX_UNDO_HISTORY = 40;
 
@@ -347,7 +364,7 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState<{ itemId: string; nonce: number } | null>(null);
   const [tool, setTool] = useState<ToolMode>('select');
   const [workspaceMode, setWorkspaceMode] = useState<
-    'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | '3d'
+    'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | 'bim' | '3d'
   >('drafting');
   const [estimateTab, setEstimateTab] = useState<EstimateSubTab>('assemblies');
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -356,9 +373,80 @@ export default function App() {
     loadOpenTakeoffState()
   );
 
+  // BIM State: Multi-storey Levels, IFC Project Settings, Clash Resolution & 3D BIM Modes
+  const [buildingLevels, setBuildingLevels] = useState<BuildingLevel[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(DEFAULT_BUILDING_LEVELS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        }
+      } catch {
+        // fallback to defaults
+      }
+    }
+    return createDefaultBuildingLevels([]);
+  });
+  const [bimSettings, setBimSettings] = useState<BimProjectSettings>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(DEFAULT_BIM_SETTINGS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            return { ...DEFAULT_BIM_SETTINGS, ...parsed };
+          }
+        }
+      } catch {
+        // fallback to defaults
+      }
+    }
+    return DEFAULT_BIM_SETTINGS;
+  });
+  const [resolvedClashIds, setResolvedClashIds] = useState<Set<string>>(() => new Set());
+  const [bim3dColorMode, setBim3dColorMode] = useState<BimColorMode>('material');
+  const [bimMaxPhaseOrder, setBimMaxPhaseOrder] = useState<number | null>(null);
+  const [clashRefreshTick, setClashRefreshTick] = useState(0);
+
   useEffect(() => {
     saveOpenTakeoffState(openTakeoffState);
   }, [openTakeoffState]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DEFAULT_BUILDING_LEVELS_KEY, JSON.stringify(buildingLevels));
+    } catch {
+      // ignore quota error
+    }
+  }, [buildingLevels]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DEFAULT_BIM_SETTINGS_KEY, JSON.stringify(bimSettings));
+    } catch {
+      // ignore quota error
+    }
+  }, [bimSettings]);
+
+  // Keep Building Levels synchronized with loaded sheets
+  useEffect(() => {
+    setBuildingLevels((prev) => {
+      const next = reconcileBuildingLevelsWithSheets(prev, sheets);
+      if (
+        next.length === prev.length &&
+        next.every(
+          (l, i) =>
+            l.id === prev[i]?.id &&
+            l.sheetId === prev[i]?.sheetId &&
+            l.elevationM === prev[i]?.elevationM
+        )
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [sheets]);
 
   // Lifted 2D CAD workspace preferences, tape measurements & per-sheet zoom/pan across 2D <-> 3D
   const [measureLinesBySheet, setMeasureLinesBySheet] = useState<
@@ -954,6 +1042,8 @@ export default function App() {
               etabsLibrary,
               paymentMeta,
               openTakeoffState,
+              buildingLevels,
+              bimSettings,
             },
           }
         );
@@ -989,6 +1079,8 @@ export default function App() {
       etabsLibrary,
       paymentMeta,
       openTakeoffState,
+      buildingLevels,
+      bimSettings,
       showSaveNotice,
     ]
   );
@@ -1021,7 +1113,7 @@ export default function App() {
         rebarEntries,
         rates,
       },
-      { etabsLibrary, paymentMeta, openTakeoffState }
+      { etabsLibrary, paymentMeta, openTakeoffState, buildingLevels, bimSettings }
     );
     showSaveNotice(`Downloaded ${fileName}`);
   };
@@ -1043,6 +1135,17 @@ export default function App() {
         const merged = bundle.openTakeoffState as OpenTakeoffWorkspaceState;
         setOpenTakeoffState(merged);
         saveOpenTakeoffState(merged);
+      }
+      if (Array.isArray(bundle.buildingLevels) && bundle.buildingLevels.length > 0) {
+        setBuildingLevels(
+          reconcileBuildingLevelsWithSheets(
+            bundle.buildingLevels as BuildingLevel[],
+            bundle.snapshot.sheets
+          )
+        );
+      }
+      if (bundle.bimSettings && typeof bundle.bimSettings === 'object') {
+        setBimSettings({ ...DEFAULT_BIM_SETTINGS, ...(bundle.bimSettings as Partial<BimProjectSettings>) });
       }
       showSaveNotice(`Opened "${bundle.snapshot.project.name}" from ${file.name}`);
     } catch (err) {
@@ -1600,6 +1703,18 @@ export default function App() {
     );
   }, []);
 
+  const handleUpdateItemBim = useCallback(
+    (id: string, patch: Partial<BimElementMetadata>) => {
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, bim: { ...item.bim, ...patch } } : item
+        )
+      );
+      setHasUnsavedChanges(true);
+    },
+    []
+  );
+
   const handleLinkParsedSpecToItem = useCallback(
     (itemId: string, spec: ParsedElementSpec) => {
       pushHistory();
@@ -1973,12 +2088,165 @@ export default function App() {
     if (sheetId !== activeSheetId) {
       setActiveSheetId(sheetId);
     }
-    if (workspaceMode === 'bar-schedule' || workspaceMode === '3d') {
+    if (workspaceMode === 'bar-schedule' || workspaceMode === '3d' || workspaceMode === 'bim') {
       setWorkspaceMode('takeoff');
     }
     setSelectedItemId(itemId);
     setFocusRequest({ itemId, nonce: Date.now() });
   };
+
+  const bimClashes = useMemo(
+    () => runBimClashDetection(sheets, classifications, items, buildingLevels),
+    // clashRefreshTick triggers manual re-check feedback from BIM Hub
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sheets, classifications, items, buildingLevels, clashRefreshTick]
+  );
+
+  const unresolvedClashItemIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of bimClashes) {
+      if (resolvedClashIds.has(c.id)) continue;
+      if (c.severity === 'hard' || c.severity === 'warning') {
+        for (const id of c.itemIds) s.add(id);
+      }
+    }
+    return s;
+  }, [bimClashes, resolvedClashIds]);
+
+  const handleToggleClashResolved = useCallback((clashId: string) => {
+    setResolvedClashIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(clashId)) next.delete(clashId);
+      else next.add(clashId);
+      return next;
+    });
+  }, []);
+
+  const handleUpdateBimSettings = useCallback((patch: Partial<BimProjectSettings>) => {
+    setBimSettings((prev) => ({ ...prev, ...patch }));
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleAddLevel = useCallback(() => {
+    setBuildingLevels((prev) => {
+      const sorted = [...prev].sort((a, b) => a.elevationM - b.elevationM);
+      const top = sorted[sorted.length - 1];
+      const nextElev = top ? top.elevationM + top.storeyHeightM : 0;
+      const nonFndCount = prev.filter((l) => !l.isFoundation).length;
+      const newLevel: BuildingLevel = {
+        id: `lvl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: `Level ${nonFndCount}`,
+        code: `L${nonFndCount}`,
+        elevationM: Number(nextElev.toFixed(2)),
+        storeyHeightM: 3.2,
+        visible: true,
+        color: BIM_LEVEL_COLORS[prev.length % BIM_LEVEL_COLORS.length],
+      };
+      return [...prev, newLevel].sort((a, b) => a.elevationM - b.elevationM);
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleUpdateLevel = useCallback((levelId: string, patch: Partial<BuildingLevel>) => {
+    setBuildingLevels((prev) =>
+      prev
+        .map((l) => (l.id === levelId ? { ...l, ...patch } : l))
+        .sort((a, b) => a.elevationM - b.elevationM)
+    );
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleDeleteLevel = useCallback((levelId: string) => {
+    setBuildingLevels((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((l) => l.id !== levelId);
+    });
+    setHasUnsavedChanges(true);
+  }, []);
+
+  const handleDuplicateLevelElements = useCallback(
+    (sourceLevelId: string) => {
+      const srcLevel = buildingLevels.find((l) => l.id === sourceLevelId);
+      if (!srcLevel || !srcLevel.sheetId) return;
+      const srcSheet = sheetsRef.current.find((s) => s.id === srcLevel.sheetId);
+      if (!srcSheet) return;
+
+      pushHistory();
+      const sorted = [...buildingLevels].sort((a, b) => a.elevationM - b.elevationM);
+      const top = sorted[sorted.length - 1];
+      const nextElev = top ? top.elevationM + top.storeyHeightM : srcLevel.elevationM + srcLevel.storeyHeightM;
+      const nonFndCount = buildingLevels.filter((l) => !l.isFoundation).length;
+
+      const newSheetId = `sheet-bim-${Date.now()}`;
+      const newLevelId = `lvl-${Date.now()}`;
+      const newLevelName = `Level ${nonFndCount} (Copy of ${srcLevel.code})`;
+      const newSheet: PlanSheet = {
+        ...srcSheet,
+        id: newSheetId,
+        sheetCode: `L${nonFndCount}`,
+        title: newLevelName,
+      };
+      const newLevel: BuildingLevel = {
+        id: newLevelId,
+        name: newLevelName,
+        code: `L${nonFndCount}`,
+        elevationM: Number(nextElev.toFixed(2)),
+        storeyHeightM: srcLevel.storeyHeightM,
+        visible: true,
+        sheetId: newSheetId,
+        color: BIM_LEVEL_COLORS[buildingLevels.length % BIM_LEVEL_COLORS.length],
+      };
+
+      const srcItems = itemsRef.current.filter((it) => it.sheetId === srcSheet.id);
+      const clonedItems: TakeoffItem[] = srcItems.map((it, idx) => ({
+        ...it,
+        id: `item-dup-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        sheetId: newSheetId,
+        bim: {
+          ...it.bim,
+          levelId: newLevelId,
+          ifcGlobalId: undefined,
+        },
+      }));
+
+      const nextSheets = [...sheetsRef.current, newSheet];
+      const nextItems = [...itemsRef.current, ...clonedItems];
+      sheetsRef.current = nextSheets;
+      itemsRef.current = nextItems;
+      setSheets(nextSheets);
+      setItems(nextItems);
+      setBuildingLevels((prev) => [...prev, newLevel].sort((a, b) => a.elevationM - b.elevationM));
+      setHasUnsavedChanges(true);
+      showSaveNotice(`Duplicated ${clonedItems.length} elements to ${newLevel.name} (+${newLevel.elevationM.toFixed(2)}m)`);
+    },
+    [buildingLevels, pushHistory, showSaveNotice]
+  );
+
+  const handleExportIfc4 = useCallback(() => {
+    if (itemsRef.current.length === 0) {
+      setErrorBanner('Trace or load at least one structural/architectural element before exporting IFC4.');
+      return;
+    }
+    const res = downloadIfc4File({
+      projectName,
+      settings: bimSettings,
+      levels: buildingLevels,
+      sheets: sheetsRef.current,
+      classifications: classificationsRef.current,
+      items: itemsRef.current,
+    });
+    showSaveNotice(`Exported OpenBIM IFC4: ${res.fileName} (${res.elementCount} elements, ${res.storeyCount} storeys)`);
+  }, [projectName, bimSettings, buildingLevels, showSaveNotice]);
+
+  const handlePreviewBimIn3D = useCallback(
+    (opts: { colorMode?: BimColorMode; itemId?: string | null; maxPhaseOrder?: number | null }) => {
+      if (opts.colorMode) setBim3dColorMode(opts.colorMode);
+      setBimMaxPhaseOrder(opts.maxPhaseOrder !== undefined ? opts.maxPhaseOrder : null);
+      if (opts.itemId !== undefined) setSelectedItemId(opts.itemId);
+      setWorkspaceMode('3d');
+    },
+    []
+  );
 
   const handleChangePaymentMeta = useCallback((next: PaymentSheetMeta) => {
     setPaymentMeta(next);
@@ -2145,6 +2413,17 @@ export default function App() {
                   >
                     <FileCode2 className="w-3.5 h-3.5 text-sky-400" />
                     <span>Export AutoCAD (.dxf)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLoadDropdown(false);
+                      handleExportIfc4();
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-[#314155] flex items-center gap-2.5"
+                  >
+                    <Box className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Export OpenBIM IFC4 (.ifc)</span>
                   </button>
                   <button
                     type="button"
@@ -2438,6 +2717,17 @@ export default function App() {
                   >
                     <FileCode2 className="w-3.5 h-3.5 text-sky-400" />
                     <span>Export AutoCAD (.dxf)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportDropdown(false);
+                      handleExportIfc4();
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-[#314155] flex items-center gap-2.5"
+                  >
+                    <Box className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Export OpenBIM IFC4 (.ifc)</span>
                   </button>
                   <button
                     type="button"
@@ -2777,9 +3067,33 @@ export default function App() {
               }
             }}
           />
+        ) : workspaceMode === 'bim' ? (
+          <BimWorkspace
+            projectName={projectName}
+            sheets={sheets}
+            classifications={classifications}
+            items={items}
+            levels={buildingLevels}
+            bimSettings={bimSettings}
+            clashes={bimClashes}
+            resolvedClashIds={resolvedClashIds}
+            onToggleClashResolved={handleToggleClashResolved}
+            onRerunClashes={() => setClashRefreshTick((t) => t + 1)}
+            onUpdateBimSettings={handleUpdateBimSettings}
+            onAddLevel={handleAddLevel}
+            onUpdateLevel={handleUpdateLevel}
+            onDeleteLevel={handleDeleteLevel}
+            onDuplicateLevelElements={handleDuplicateLevelElements}
+            onUpdateItemBim={handleUpdateItemBim}
+            onExportIfc4={handleExportIfc4}
+            onPreviewIn3D={handlePreviewBimIn3D}
+            onOpenItemIn2D={handleSelectAndFocusItem}
+          />
         ) : (
           <Structural3DViewer
             sheet={activeSheet}
+            sheets={sheets}
+            levels={buildingLevels}
             classifications={classifications}
             items={items}
             selectedItemId={selectedItemId}
@@ -2790,10 +3104,18 @@ export default function App() {
             showRightPanel={showRightPanel}
             onToggleLeftSidebar={() => setShowLeftSidebar((v) => !v)}
             onToggleRightPanel={() => setShowRightPanel((v) => !v)}
+            initialColorMode={bim3dColorMode}
+            clashItemIds={unresolvedClashItemIds}
+            maxPhaseOrder={bimMaxPhaseOrder}
+            onOpenBimWorkspace={() => setWorkspaceMode('bim')}
+            onExportIfc={handleExportIfc4}
           />
         )}
 
-        {showRightPanel && workspaceMode !== 'bar-schedule' && workspaceMode !== 'estimate' && (
+        {showRightPanel &&
+          workspaceMode !== 'bar-schedule' &&
+          workspaceMode !== 'estimate' &&
+          workspaceMode !== 'bim' && (
           <RightPanel
             sheets={sheets}
             activeSheet={activeSheet}
@@ -2827,6 +3149,8 @@ export default function App() {
             onOpenBarSchedule={() => setWorkspaceMode('bar-schedule')}
             onOpenPaymentWorkbook={(tab) => setPaymentWorkbookModal({ open: true, tab })}
             onCollapse={() => setShowRightPanel(false)}
+            levels={buildingLevels}
+            onUpdateItemBim={handleUpdateItemBim}
           />
         )}
       </main>
@@ -2841,6 +3165,7 @@ export default function App() {
                 { id: 'takeoff', label: 'Takeoff' },
                 { id: 'bar-schedule', label: 'BBS' },
                 { id: 'estimate', label: 'Estimate' },
+                { id: 'bim', label: 'BIM Hub' },
                 { id: '3d', label: '3D View' },
               ] as const
             ).map((tab) => (
@@ -2882,6 +3207,8 @@ export default function App() {
                 ? 'BAR SCHEDULE'
                 : workspaceMode === 'estimate'
                 ? 'ESTIMATE'
+                : workspaceMode === 'bim'
+                ? 'BIM COORDINATION'
                 : '3D MODEL'}
             </span>
             <button
@@ -2928,6 +3255,7 @@ export default function App() {
         classifications={classifications}
         items={items}
         rebarEntries={rebarEntries}
+        onExportIfc={handleExportIfc4}
       />
 
       <CommandPalette
@@ -2950,6 +3278,7 @@ export default function App() {
         onOpenSheetGallery={() => setShowSheetGallery(true)}
         onOpenRebarStudio={() => handleOpenRebarDetail(selectedItemId)}
         onOpenCadExport={() => setShowCadExportModal(true)}
+        onExportIfc={handleExportIfc4}
         onExportExcel={handleExportExcel}
         onToggleUnits={() =>
           setOpenTakeoffState((prev) => ({

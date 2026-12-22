@@ -9,8 +9,18 @@ import {
 } from '../types/takeoff';
 import { computeItemMetrics } from './geometry';
 import { computeGridGeometry } from './gridSystem';
+import {
+  BIM_DISCIPLINE_META,
+  BIM_PHASE_META,
+  BimColorMode,
+  BimDiscipline,
+  BimPhase,
+  BuildingLevel,
+  componentTypeToDefaultPhase,
+  componentTypeToDiscipline,
+} from '../types/bim';
 
-export type StructuralFilterMode = 'all' | 'rc-frame' | 'envelope-mep';
+export type StructuralFilterMode = 'all' | 'rc-frame' | 'envelope-mep' | 'STR' | 'ARC' | 'MEP' | 'FIN';
 
 export interface BuiltSceneStats {
   totalMembers: number;
@@ -36,6 +46,9 @@ export interface SelectableMemberEntry {
   baseY: number;
   explodeLayer: number;
   accentColor: THREE.Color;
+  discipline?: BimDiscipline;
+  phase?: BimPhase;
+  levelId?: string;
 }
 
 export interface BuiltStructuralModel {
@@ -251,8 +264,16 @@ export function resolveStructuralType(
     : 'room-finish';
 }
 
-function matchesFilter(type: StructuralComponentType, filter: StructuralFilterMode): boolean {
+function matchesFilter(
+  type: StructuralComponentType,
+  filter: StructuralFilterMode,
+  itemDiscipline?: BimDiscipline
+): boolean {
   if (filter === 'all') return true;
+  if (filter === 'STR' || filter === 'ARC' || filter === 'MEP' || filter === 'FIN') {
+    const disc = itemDiscipline || componentTypeToDiscipline(type);
+    return disc === filter;
+  }
   if (filter === 'rc-frame') {
     return (
       type === 'footing' ||
@@ -311,6 +332,9 @@ function registerMesh(
   if (mat && 'emissive' in mat) {
     mat.userData.baseEmissive = mat.emissive.getHex();
     mat.userData.baseEmissiveIntensity = mat.emissiveIntensity;
+    if ('color' in mat && mat.color) {
+      mat.userData.baseColorHex = mat.color.getHex();
+    }
   }
   meshes.push(mesh);
 }
@@ -353,6 +377,16 @@ export function buildStructuralSceneModel(options: {
   isSoftwareGl: boolean;
   maxAnisotropy: number;
   blueprintTexture?: THREE.Texture | null;
+  /** Optional level elevation offset in meters for multi-storey federated BIM */
+  elevationOffsetM?: number;
+  /** Optional floor-to-floor storey height override in meters */
+  storeyHeightOverrideM?: number;
+  /** Optional level ID tag attached to every generated member */
+  levelId?: string;
+  /** Optional 4D construction phase filter (hides phases after this order) */
+  maxPhaseOrder?: number | null;
+  /** Skip building default ground plinth/grid when composed inside a federated multi-level model */
+  omitGroundHelpers?: boolean;
 }): BuiltStructuralModel {
   const {
     sheet,
@@ -364,6 +398,11 @@ export function buildStructuralSceneModel(options: {
     isSoftwareGl,
     maxAnisotropy,
     blueprintTexture,
+    elevationOffsetM = 0,
+    storeyHeightOverrideM,
+    levelId,
+    maxPhaseOrder = null,
+    omitGroundHelpers = false,
   } = options;
 
   const root = new THREE.Group();
@@ -431,46 +470,48 @@ export function buildStructuralSceneModel(options: {
   const sheetWidthM = sheet ? sheet.width / ppm : 24;
   const sheetHeightM = sheet ? sheet.height / ppm : 18;
 
-  if (sheet && showBlueprintFloor && blueprintTexture) {
-    blueprintTexture.colorSpace = THREE.SRGBColorSpace;
-    blueprintTexture.anisotropy = maxAnisotropy;
-    const planeGeo = new THREE.PlaneGeometry(sheetWidthM, sheetHeightM);
-    const planeMat = new THREE.MeshStandardMaterial({
-      map: blueprintTexture,
-      roughness: 0.95,
-      metalness: 0.0,
-      polygonOffset: true,
-      polygonOffsetFactor: 2,
-      polygonOffsetUnits: 2,
-    });
-    floorPlane = new THREE.Mesh(planeGeo, planeMat);
-    floorPlane.rotation.x = -Math.PI / 2;
-    floorPlane.position.y = -0.008;
-    floorPlane.receiveShadow = true;
-    floorPlane.name = 'BlueprintGroundPlane';
-    root.add(floorPlane);
-  } else {
-    // Subtle architectural site plinth when blueprint floor is toggled off
-    const padW = Math.max(20, sheetWidthM * 1.05);
-    const padD = Math.max(16, sheetHeightM * 1.05);
-    const padGeo = new THREE.BoxGeometry(padW, 0.06, padD);
-    const padMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      roughness: 0.94,
-      metalness: 0.02,
-      polygonOffset: true,
-      polygonOffsetFactor: 2,
-      polygonOffsetUnits: 2,
-    });
-    floorPlane = new THREE.Mesh(padGeo, padMat);
-    floorPlane.position.y = -0.04;
-    floorPlane.receiveShadow = true;
-    root.add(floorPlane);
+  if (!omitGroundHelpers) {
+    if (sheet && showBlueprintFloor && blueprintTexture) {
+      blueprintTexture.colorSpace = THREE.SRGBColorSpace;
+      blueprintTexture.anisotropy = maxAnisotropy;
+      const planeGeo = new THREE.PlaneGeometry(sheetWidthM, sheetHeightM);
+      const planeMat = new THREE.MeshStandardMaterial({
+        map: blueprintTexture,
+        roughness: 0.95,
+        metalness: 0.0,
+        polygonOffset: true,
+        polygonOffsetFactor: 2,
+        polygonOffsetUnits: 2,
+      });
+      floorPlane = new THREE.Mesh(planeGeo, planeMat);
+      floorPlane.rotation.x = -Math.PI / 2;
+      floorPlane.position.y = elevationOffsetM - 0.008;
+      floorPlane.receiveShadow = true;
+      floorPlane.name = 'BlueprintGroundPlane';
+      root.add(floorPlane);
+    } else {
+      // Subtle architectural site plinth when blueprint floor is toggled off
+      const padW = Math.max(20, sheetWidthM * 1.05);
+      const padD = Math.max(16, sheetHeightM * 1.05);
+      const padGeo = new THREE.BoxGeometry(padW, 0.06, padD);
+      const padMat = new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.94,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: 2,
+        polygonOffsetUnits: 2,
+      });
+      floorPlane = new THREE.Mesh(padGeo, padMat);
+      floorPlane.position.y = elevationOffsetM - 0.04;
+      floorPlane.receiveShadow = true;
+      root.add(floorPlane);
+    }
   }
 
   const gridSize = Math.max(30, Math.ceil(Math.max(sheetWidthM, sheetHeightM) * 1.4));
   const gridHelper = new THREE.GridHelper(gridSize, gridSize, 0x94a3b8, 0xcbd5e1);
-  gridHelper.position.y = -0.012;
+  gridHelper.position.y = elevationOffsetM - 0.012;
   const gridMats = Array.isArray(gridHelper.material)
     ? gridHelper.material
     : [gridHelper.material];
@@ -478,7 +519,9 @@ export function buildStructuralSceneModel(options: {
     gm.transparent = true;
     gm.opacity = showBlueprintFloor && blueprintTexture ? 0.22 : 0.45;
   }
-  root.add(gridHelper);
+  if (!omitGroundHelpers) {
+    root.add(gridHelper);
+  }
 
   // Structural ETABS Axis Grid Overlay in 3D when enabled on the active sheet
   if (sheet?.structuralGrid?.enabled) {
@@ -553,20 +596,22 @@ export function buildStructuralSceneModel(options: {
     isCalibrated,
   };
 
-  // Determine default storey height from visible columns/walls so beams & slabs land cleanly on top
-  let defaultStoreyH = 3.0;
-  for (const it of sheetItems) {
-    const cls = clsMap.get(it.classificationId);
-    const type = resolveStructuralType(it, cls);
-    if (type === 'column') {
-      const dMm = it.dimensions?.depthMm;
-      const h =
-        dMm && dMm > 1200
-          ? dMm / 1000
-          : it.dimensions?.memberDepthM ?? (cls?.wallHeightMeters || 3.0);
-      if (h >= 2.0 && h <= 6.5) {
-        defaultStoreyH = h;
-        break;
+  // Determine default storey height from override or visible columns so beams & slabs land cleanly on top
+  let defaultStoreyH = storeyHeightOverrideM && storeyHeightOverrideM >= 1.5 ? storeyHeightOverrideM : 3.0;
+  if (!storeyHeightOverrideM) {
+    for (const it of sheetItems) {
+      const cls = clsMap.get(it.classificationId);
+      const type = resolveStructuralType(it, cls);
+      if (type === 'column') {
+        const dMm = it.dimensions?.depthMm;
+        const h =
+          dMm && dMm > 1200
+            ? dMm / 1000
+            : it.dimensions?.memberDepthM ?? (cls?.wallHeightMeters || 3.0);
+        if (h >= 2.0 && h <= 6.5) {
+          defaultStoreyH = h;
+          break;
+        }
       }
     }
   }
@@ -941,7 +986,10 @@ export function buildStructuralSceneModel(options: {
     if (cls && !cls.visible) continue;
 
     const compType = resolveStructuralType(item, cls);
-    if (!matchesFilter(compType, filterMode)) continue;
+    const itemDiscipline = item.bim?.discipline || componentTypeToDiscipline(compType);
+    const itemPhase = item.bim?.phase || componentTypeToDefaultPhase(compType, item.label);
+    if (maxPhaseOrder !== null && BIM_PHASE_META[itemPhase].order > maxPhaseOrder) continue;
+    if (!matchesFilter(compType, filterMode, itemDiscipline)) continue;
     if (!item.points || item.points.length === 0) continue;
 
     stats.visibleMembers++;
@@ -2067,16 +2115,20 @@ export function buildStructuralSceneModel(options: {
       }
     }
 
-    itemGroup.position.y = baseY;
+    const finalBaseY = baseY + elevationOffsetM;
+    itemGroup.position.y = finalBaseY;
     root.add(itemGroup);
     members.set(item.id, {
       itemId: item.id,
       group: itemGroup,
       meshes,
       edgeLines,
-      baseY,
+      baseY: finalBaseY,
       explodeLayer,
       accentColor,
+      discipline: item.bim?.discipline || componentTypeToDiscipline(compType),
+      phase: item.bim?.phase || componentTypeToDefaultPhase(compType, item.label),
+      levelId: item.bim?.levelId || levelId,
     });
   }
 
@@ -2108,24 +2160,279 @@ export function buildStructuralSceneModel(options: {
   };
 }
 
+function createLevelDatumTexture(label: string, colorHex: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 64);
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(4, 8, 248, 48, 8);
+    ctx.fill();
+    ctx.strokeStyle = colorHex;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.fillStyle = colorHex;
+    ctx.fillRect(14, 18, 6, 28);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 24px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label.slice(0, 16), 30, 33);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Composes multiple BuildingLevels (each linked to its PlanSheet) into a single
+ * stacked multi-storey Federated BIM 3D scene with datum planes and elevation tags.
+ */
+export function buildFederatedBimModel(options: {
+  levels: BuildingLevel[];
+  sheets: PlanSheet[];
+  classifications: TakeoffClassification[];
+  items: TakeoffItem[];
+  filterMode: StructuralFilterMode;
+  showBlueprintFloor: boolean;
+  showEdges: boolean;
+  showLevelDatums: boolean;
+  isSoftwareGl: boolean;
+  maxAnisotropy: number;
+  activeSheetTexture?: THREE.Texture | null;
+  activeSheetId?: string | null;
+  maxPhaseOrder?: number | null;
+}): BuiltStructuralModel {
+  const {
+    levels,
+    sheets,
+    classifications,
+    items,
+    filterMode,
+    showBlueprintFloor,
+    showEdges,
+    showLevelDatums,
+    isSoftwareGl,
+    maxAnisotropy,
+    activeSheetTexture,
+    activeSheetId,
+    maxPhaseOrder = null,
+  } = options;
+
+  const root = new THREE.Group();
+  root.name = 'FederatedBimRoot';
+  const members = new Map<string, SelectableMemberEntry>();
+  const sheetMap = new Map(sheets.map((s) => [s.id, s]));
+
+  const stats: BuiltSceneStats = {
+    totalMembers: 0,
+    visibleMembers: 0,
+    footingCount: 0,
+    columnCount: 0,
+    beamCount: 0,
+    slabCount: 0,
+    wallCount: 0,
+    openingCount: 0,
+    finishCount: 0,
+    mepCount: 0,
+    boundingBox: new THREE.Box3(),
+    pixelsPerMeter: 50,
+    isCalibrated: true,
+  };
+
+  // Base architectural site plinth & ground grid at elevation 0
+  const siteGeo = new THREE.BoxGeometry(36, 0.06, 28);
+  const siteMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    roughness: 0.94,
+    metalness: 0.02,
+    polygonOffset: true,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
+  });
+  const floorPlane = new THREE.Mesh(siteGeo, siteMat);
+  floorPlane.position.y = -0.04;
+  floorPlane.receiveShadow = true;
+  root.add(floorPlane);
+
+  const gridHelper = new THREE.GridHelper(48, 48, 0x94a3b8, 0xcbd5e1);
+  gridHelper.position.y = -0.012;
+  const gMats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material];
+  for (const gm of gMats) {
+    gm.transparent = true;
+    gm.opacity = 0.35;
+  }
+  root.add(gridHelper);
+
+  const sortedLevels = [...levels]
+    .filter((l) => l.visible)
+    .sort((a, b) => a.elevationM - b.elevationM);
+
+  // Track which sheets were already built through assigned levels
+  const builtSheetIds = new Set<string>();
+  const bbox = new THREE.Box3();
+
+  for (let li = 0; li < sortedLevels.length; li++) {
+    const lvl = sortedLevels[li];
+    const sheet = lvl.sheetId ? sheetMap.get(lvl.sheetId) || null : null;
+
+    if (sheet) {
+      builtSheetIds.add(sheet.id);
+      const isAct = sheet.id === activeSheetId;
+      const sub = buildStructuralSceneModel({
+        sheet,
+        classifications,
+        items,
+        filterMode,
+        showBlueprintFloor: isAct && showBlueprintFloor,
+        showEdges,
+        isSoftwareGl,
+        maxAnisotropy,
+        blueprintTexture: isAct ? activeSheetTexture : null,
+        elevationOffsetM: lvl.elevationM,
+        storeyHeightOverrideM: lvl.storeyHeightM,
+        levelId: lvl.id,
+        maxPhaseOrder,
+        omitGroundHelpers: true,
+      });
+
+      // Add a level index shift to explodeLayer so upper storeys cleanly separate above lower storeys
+      sub.members.forEach((entry, id) => {
+        entry.explodeLayer = li * 1.15 + entry.explodeLayer * 0.35;
+        members.set(id, entry);
+      });
+
+      root.add(sub.root);
+      stats.totalMembers += sub.stats.totalMembers;
+      stats.visibleMembers += sub.stats.visibleMembers;
+      stats.footingCount += sub.stats.footingCount;
+      stats.columnCount += sub.stats.columnCount;
+      stats.beamCount += sub.stats.beamCount;
+      stats.slabCount += sub.stats.slabCount;
+      stats.wallCount += sub.stats.wallCount;
+      stats.openingCount += sub.stats.openingCount;
+      stats.finishCount += sub.stats.finishCount;
+      stats.mepCount += sub.stats.mepCount;
+      stats.pixelsPerMeter = sub.stats.pixelsPerMeter;
+      if (!sub.stats.isCalibrated) stats.isCalibrated = false;
+      if (!sub.stats.boundingBox.isEmpty()) bbox.union(sub.stats.boundingBox);
+    }
+
+    // Translucent datum plane & floating elevation marker
+    if (showLevelDatums) {
+      const datumColor = lvl.color || '#2563EB';
+      const w = bbox.isEmpty() ? 20 : Math.max(18, bbox.max.x - bbox.min.x + 6);
+      const d = bbox.isEmpty() ? 16 : Math.max(14, bbox.max.z - bbox.min.z + 6);
+      const cx = bbox.isEmpty() ? 0 : (bbox.min.x + bbox.max.x) / 2;
+      const cz = bbox.isEmpty() ? 0 : (bbox.min.z + bbox.max.z) / 2;
+
+      const edgesGeo = new THREE.EdgesGeometry(new THREE.PlaneGeometry(w, d));
+      edgesGeo.rotateX(-Math.PI / 2);
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: new THREE.Color(datumColor),
+        transparent: true,
+        opacity: 0.48,
+      });
+      const outline = new THREE.LineSegments(edgesGeo, edgeMat);
+      outline.position.set(cx, lvl.elevationM, cz);
+      outline.raycast = () => {};
+      root.add(outline);
+
+      const sign = lvl.elevationM >= 0 ? '+' : '';
+      const tagTex = createLevelDatumTexture(
+        `${lvl.code} ${sign}${lvl.elevationM.toFixed(2)}m`,
+        datumColor
+      );
+      const spMat = new THREE.SpriteMaterial({
+        map: tagTex,
+        transparent: true,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(spMat);
+      sprite.position.set(cx - w / 2 - 1.2, lvl.elevationM + 0.15, cz + d / 2);
+      sprite.scale.set(3.4, 0.85, 1);
+      sprite.raycast = () => {};
+      root.add(sprite);
+    }
+  }
+
+  // Fallback: if no visible level had an assigned sheet, render the active sheet cleanly at y=0
+  if (builtSheetIds.size === 0 && activeSheetId) {
+    const activeSheet = sheetMap.get(activeSheetId) || null;
+    if (activeSheet) {
+      return buildStructuralSceneModel({
+        sheet: activeSheet,
+        classifications,
+        items,
+        filterMode,
+        showBlueprintFloor,
+        showEdges,
+        isSoftwareGl,
+        maxAnisotropy,
+        blueprintTexture: activeSheetTexture,
+        maxPhaseOrder,
+      });
+    }
+  }
+
+  if (bbox.isEmpty()) {
+    bbox.setFromCenterAndSize(new THREE.Vector3(0, 1.5, 0), new THREE.Vector3(16, 4, 12));
+  }
+  stats.boundingBox = bbox;
+
+  return {
+    root,
+    floorPlane,
+    gridHelper,
+    members,
+    stats,
+  };
+}
+
 export function applySelectionHighlight(
   members: Map<string, SelectableMemberEntry>,
   selectedItemId: string | null,
-  hoveredItemId: string | null
+  hoveredItemId: string | null,
+  colorMode: BimColorMode = 'material',
+  clashItemIds?: Set<string>
 ) {
   members.forEach((entry, id) => {
     const isSelected = id === selectedItemId;
     const isHovered = !isSelected && id === hoveredItemId;
+    const isClash = Boolean(clashItemIds?.has(id));
 
     for (const mesh of entry.meshes) {
       const mat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
-      if (!mat || !('emissive' in mat)) continue;
+      if (!mat) continue;
+
+      // Apply semantic BIM color override (Material / Discipline / Phase / Clash)
+      if ('color' in mat && mat.color) {
+        if (colorMode === 'discipline' && entry.discipline) {
+          mat.color.set(BIM_DISCIPLINE_META[entry.discipline].color);
+        } else if (colorMode === 'phase' && entry.phase) {
+          mat.color.set(BIM_PHASE_META[entry.phase].color);
+        } else if (colorMode === 'clash') {
+          mat.color.set(isClash ? '#EF4444' : '#94A3B8');
+        } else if (typeof mat.userData.baseColorHex === 'number') {
+          mat.color.setHex(mat.userData.baseColorHex);
+        }
+      }
+
+      if (!('emissive' in mat)) continue;
       if (isSelected) {
         mat.emissive.setHex(0x2563eb);
-        mat.emissiveIntensity = 0.42;
+        mat.emissiveIntensity = 0.45;
+      } else if (colorMode === 'clash' && isClash) {
+        mat.emissive.setHex(0xef4444);
+        mat.emissiveIntensity = 0.5;
       } else if (isHovered) {
         mat.emissive.setHex(0x38bdf8);
-        mat.emissiveIntensity = 0.22;
+        mat.emissiveIntensity = 0.24;
       } else {
         mat.emissive.setHex((mat.userData.baseEmissive as number) ?? 0x000000);
         mat.emissiveIntensity = (mat.userData.baseEmissiveIntensity as number) ?? 0;
@@ -2136,6 +2443,9 @@ export function applySelectionHighlight(
       const lMat = lines.material as THREE.LineBasicMaterial;
       if (isSelected) {
         lMat.color.setHex(0x60a5fa);
+        lMat.opacity = 1;
+      } else if (colorMode === 'clash' && isClash) {
+        lMat.color.setHex(0xf87171);
         lMat.opacity = 1;
       } else if (isHovered) {
         lMat.color.setHex(0x38bdf8);

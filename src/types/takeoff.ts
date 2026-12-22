@@ -1,3 +1,5 @@
+import type { BimElementMetadata } from './bim';
+
 export type ToolMode =
   | 'select'
   | 'pan'
@@ -559,6 +561,7 @@ export interface TakeoffItem {
   /** Optional bounding box in sheet pixels [xMin, yMin, xMax, yMax] */
   box?: [number, number, number, number];
   dimensions?: ItemDimensions;
+  bim?: BimElementMetadata;
   source: 'manual' | 'traced' | 'imported';
 }
 

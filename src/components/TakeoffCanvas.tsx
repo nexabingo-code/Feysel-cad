@@ -228,8 +228,8 @@ interface TakeoffCanvasProps {
   onSelectSheet?: (id: string) => void;
   onDeleteSheet?: (id: string) => void;
   onOpenStartScreen?: () => void;
-  workspaceMode?: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | '3d';
-  onSetWorkspaceMode?: (mode: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | '3d') => void;
+  workspaceMode?: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | 'bim' | '3d';
+  onSetWorkspaceMode?: (mode: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | 'bim' | '3d') => void;
   onOpenPaymentWorkbook?: (tab: 'boq' | 'takeoff' | 'bbs') => void;
   onOpenRebarStudio?: () => void;
   onExportExcel?: () => void;
@@ -7369,6 +7369,13 @@ export const TakeoffCanvas: React.FC<TakeoffCanvasProps> = ({
             className="h-full px-3 text-[11px] font-medium border-r border-[#2E3744] text-[#9AA6B6] hover:text-white hover:bg-[#252C36] transition-colors whitespace-nowrap hidden sm:inline-flex items-center"
           >
             Estimate
+          </button>
+          <button
+            type="button"
+            onClick={() => onSetWorkspaceMode?.('bim')}
+            className="h-full px-3 text-[11px] font-medium border-r border-[#2E3744] text-sky-300 hover:text-white hover:bg-[#252C36] transition-colors whitespace-nowrap"
+          >
+            BIM
           </button>
           <button
             type="button"

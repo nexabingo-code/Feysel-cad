@@ -23,6 +23,7 @@ import {
   TakeoffClassification,
   TakeoffItem,
 } from '../types/takeoff';
+import type { BimElementMetadata, BuildingLevel } from '../types/bim';
 import {
   computeEurocodeBoq,
   computeItemMetrics,
@@ -64,6 +65,8 @@ interface RightPanelProps {
   onOpenBarSchedule?: () => void;
   onOpenPaymentWorkbook?: (tab: 'boq' | 'takeoff' | 'bbs') => void;
   onCollapse?: () => void;
+  levels?: BuildingLevel[];
+  onUpdateItemBim?: (itemId: string, patch: Partial<BimElementMetadata>) => void;
 }
 
 const REBAR_DIAMETERS = [8, 10, 12, 14, 16, 20, 24, 25, 32];
@@ -101,6 +104,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onOpenBarSchedule,
   onOpenPaymentWorkbook,
   onCollapse,
+  levels,
+  onUpdateItemBim,
 }) => {
   const [activeTab, setActiveTab] = useState<'quantities' | 'elements' | 'boq'>('quantities');
   const [scope, setScope] = useState<'sheet' | 'all'>('sheet');
@@ -350,6 +355,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               onUpdateItemReinforcement={onUpdateItemReinforcement}
               onLinkParsedSpec={onLinkParsedSpecToItem}
               onOpenRebarDetail={onOpenRebarDetail}
+              levels={levels}
+              onUpdateItemBim={onUpdateItemBim}
             />
           )}
 

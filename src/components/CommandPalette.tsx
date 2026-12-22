@@ -33,13 +33,14 @@ interface CommandPaletteProps {
   items: TakeoffItem[];
   rebarEntries: RebarEntry[];
   unitSystem: UnitSystem;
-  onSetWorkspaceMode: (mode: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | '3d') => void;
+  onSetWorkspaceMode: (mode: 'drafting' | 'bar-schedule' | 'takeoff' | 'estimate' | 'bim' | '3d') => void;
   onSelectTool: (tool: ToolMode) => void;
   onSelectSheet: (sheetId: string) => void;
   onFocusItem: (itemId: string, sheetId: string) => void;
   onOpenSheetGallery: () => void;
   onOpenRebarStudio: () => void;
   onOpenCadExport: () => void;
+  onExportIfc?: () => void;
   onExportExcel: () => void;
   onToggleUnits: () => void;
   onLoadSamplePlan: () => void;
@@ -59,6 +60,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenSheetGallery,
   onOpenRebarStudio,
   onOpenCadExport,
+  onExportIfc,
   onExportExcel,
   onToggleUnits,
   onLoadSamplePlan,
@@ -106,6 +108,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         onRun: () => onSetWorkspaceMode('estimate'),
       },
       {
+        id: 'mode-bim',
+        group: 'Workspace',
+        label: 'BIM Hub (Levels, Clashes & IFC)',
+        subtitle: 'Multi-storey levels, clash detection, IFC schedules & 4D timeline',
+        onRun: () => onSetWorkspaceMode('bim'),
+      },
+      {
         id: 'mode-3d',
         group: 'Workspace',
         label: '3D Structural View',
@@ -138,6 +147,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         label: 'Export AutoCAD (.dxf)',
         onRun: onOpenCadExport,
       },
+      ...(onExportIfc
+        ? [
+            {
+              id: 'act-export-ifc',
+              group: 'Actions' as const,
+              label: 'Export OpenBIM IFC4 (.ifc)',
+              subtitle: 'ISO 10303-21 STEP model for Revit / Navisworks / ArchiCAD',
+              onRun: onExportIfc,
+            },
+          ]
+        : []),
       {
         id: 'act-export-xlsx',
         group: 'Actions',
@@ -270,6 +290,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenSheetGallery,
     onOpenRebarStudio,
     onOpenCadExport,
+    onExportIfc,
     onExportExcel,
     onToggleUnits,
     onLoadSamplePlan,
@@ -299,9 +320,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (action.id === 'mode-bbs') return <Table2 className="w-3.5 h-3.5 text-slate-400" />;
     if (action.id === 'mode-takeoff') return <Calculator className="w-3.5 h-3.5 text-slate-400" />;
     if (action.id === 'mode-estimate') return <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600" />;
+    if (action.id === 'mode-bim') return <Layers className="w-3.5 h-3.5 text-blue-600" />;
     if (action.id === 'mode-3d') return <Box className="w-3.5 h-3.5 text-slate-400" />;
     if (action.id === 'act-gallery') return <GitCompare className="w-3.5 h-3.5 text-slate-400" />;
     if (action.id === 'act-export-dxf') return <FileCode2 className="w-3.5 h-3.5 text-slate-400" />;
+    if (action.id === 'act-export-ifc') return <Layers className="w-3.5 h-3.5 text-sky-600" />;
     if (action.id === 'act-export-xlsx') return <Download className="w-3.5 h-3.5 text-slate-400" />;
     if (action.group === 'Tools') return <Ruler className="w-3.5 h-3.5 text-slate-400" />;
     return <Layers className="w-3.5 h-3.5 text-slate-400" />;

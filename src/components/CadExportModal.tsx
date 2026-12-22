@@ -29,6 +29,7 @@ interface CadExportModalProps {
   classifications: TakeoffClassification[];
   items: TakeoffItem[];
   rebarEntries: RebarEntry[];
+  onExportIfc?: () => void;
 }
 
 export const CadExportModal: React.FC<CadExportModalProps> = ({
@@ -40,6 +41,7 @@ export const CadExportModal: React.FC<CadExportModalProps> = ({
   classifications,
   items,
   rebarEntries,
+  onExportIfc,
 }) => {
   const [units, setUnits] = useState<'m' | 'mm'>('m');
   const [sheetScope, setSheetScope] = useState<'active' | 'all'>('active');
@@ -362,6 +364,17 @@ export const CadExportModal: React.FC<CadExportModalProps> = ({
             >
               Cancel
             </button>
+            {onExportIfc && (
+              <button
+                type="button"
+                onClick={onExportIfc}
+                disabled={items.length === 0}
+                className="px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white rounded-md flex items-center gap-1.5 transition-colors"
+              >
+                <Layers className="w-3.5 h-3.5 text-sky-400" />
+                <span>Export IFC4</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleDownload}

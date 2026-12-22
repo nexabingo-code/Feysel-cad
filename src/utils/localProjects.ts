@@ -50,6 +50,8 @@ export interface FeyselProjectBundle {
   paymentMeta?: unknown;
   openTakeoffState?: unknown;
   cgbConfigs?: Record<string, unknown>;
+  buildingLevels?: unknown;
+  bimSettings?: unknown;
 }
 
 export interface LocalFileHandle {
@@ -72,6 +74,8 @@ export interface FeyselBundleExtras {
   etabsLibrary?: unknown;
   paymentMeta?: unknown;
   openTakeoffState?: unknown;
+  buildingLevels?: unknown;
+  bimSettings?: unknown;
 }
 
 function readAllSnapshots(): Record<string, LocalProjectSnapshot> {
@@ -223,6 +227,8 @@ export function buildFeyselProjectBundle(
     etabsLibrary: extras?.etabsLibrary,
     paymentMeta: extras?.paymentMeta,
     openTakeoffState: extras?.openTakeoffState,
+    buildingLevels: extras?.buildingLevels,
+    bimSettings: extras?.bimSettings,
     cgbConfigs: Object.keys(cgbConfigs).length > 0 ? cgbConfigs : undefined,
   };
 }
@@ -395,5 +401,7 @@ export function parseFeyselProjectBundle(rawText: string): FeyselProjectBundle {
     etabsLibrary: obj.etabsLibrary,
     paymentMeta: obj.paymentMeta,
     openTakeoffState: obj.openTakeoffState,
+    buildingLevels: obj.buildingLevels,
+    bimSettings: obj.bimSettings,
   };
 }

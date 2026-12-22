@@ -14,11 +14,20 @@ import {
   PanelLeftOpen,
   PanelRightOpen,
   PenTool,
+  Scissors,
 } from 'lucide-react';
 import { PlanSheet, TakeoffClassification, TakeoffItem } from '../types/takeoff';
+import {
+  BIM_DISCIPLINE_META,
+  BIM_PHASE_META,
+  BimColorMode,
+  BuildingLevel,
+  componentTypeToIfcClass,
+} from '../types/bim';
 import { computeItemMetrics } from '../utils/geometry';
 import {
   applySelectionHighlight,
+  buildFederatedBimModel,
   buildStructuralSceneModel,
   BuiltStructuralModel,
   disposeObject3D,
@@ -27,9 +36,12 @@ import {
 } from '../utils/structural3dBuilder';
 
 type CameraPreset = 'iso' | 'top' | 'front' | 'side';
+type SectionCutAxis = 'off' | 'y' | 'x' | 'z';
 
 interface Structural3DViewerProps {
   sheet: PlanSheet | null;
+  sheets?: PlanSheet[];
+  levels?: BuildingLevel[];
   classifications: TakeoffClassification[];
   items: TakeoffItem[];
   selectedItemId: string | null;
@@ -40,6 +52,11 @@ interface Structural3DViewerProps {
   showRightPanel: boolean;
   onToggleLeftSidebar: () => void;
   onToggleRightPanel: () => void;
+  initialColorMode?: BimColorMode;
+  clashItemIds?: Set<string>;
+  maxPhaseOrder?: number | null;
+  onOpenBimWorkspace?: () => void;
+  onExportIfc?: () => void;
 }
 
 function detectSoftwareWebGL(): { supported: boolean; isSoftware: boolean } {
@@ -61,6 +78,8 @@ function detectSoftwareWebGL(): { supported: boolean; isSoftware: boolean } {
 
 export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
   sheet,
+  sheets,
+  levels,
   classifications,
   items,
   selectedItemId,
@@ -71,17 +90,34 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
   showRightPanel,
   onToggleLeftSidebar,
   onToggleRightPanel,
+  initialColorMode = 'material',
+  clashItemIds,
+  maxPhaseOrder = null,
+  onOpenBimWorkspace,
+  onExportIfc,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
-  // Interactive 3D viewer controls
+  // Interactive 3D BIM viewer controls
   const [filterMode, setFilterMode] = useState<StructuralFilterMode>('all');
+  const [colorMode, setColorMode] = useState<BimColorMode>(initialColorMode);
+  const [federatedAllLevels, setFederatedAllLevels] = useState(true);
+  const [showLevelDatums, setShowLevelDatums] = useState(true);
+  const [sectionAxis, setSectionAxis] = useState<SectionCutAxis>('off');
+  const [sectionRatio, setSectionRatio] = useState(0.62);
   const [showBlueprintFloor, setShowBlueprintFloor] = useState(true);
   const [showEdges, setShowEdges] = useState(true);
   const [explodeFactor, setExplodeFactor] = useState(0);
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [contextStatus, setContextStatus] = useState<'ok' | 'lost' | 'unsupported'>('ok');
+
+  useEffect(() => {
+    setColorMode(initialColorMode);
+  }, [initialColorMode]);
+
+  const hasMultiLevels = Boolean(levels && levels.length > 0 && sheets && sheets.length > 0);
+  const activeFederated = federatedAllLevels && hasMultiLevels;
 
   // Mutable refs accessed from Three.js RAF/event handlers without tearing down renderer
   const onSelectItemRef = useRef(onSelectItem);
@@ -90,6 +126,10 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
   selectedItemIdRef.current = selectedItemId;
   const hoveredItemIdRef = useRef(hoveredItemId);
   hoveredItemIdRef.current = hoveredItemId;
+  const colorModeRef = useRef(colorMode);
+  colorModeRef.current = colorMode;
+  const clashIdsRef = useRef(clashItemIds);
+  clashIdsRef.current = clashItemIds;
   const explodeTargetRef = useRef(explodeFactor);
   explodeTargetRef.current = explodeFactor;
   const explodeCurrentRef = useRef(explodeFactor);
@@ -115,50 +155,49 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
     blueprintUrl: string | null;
   } | null>(null);
 
-  const sheetItems = useMemo(
-    () => (sheet ? items.filter((it) => it.sheetId === sheet.id) : []),
-    [sheet, items]
-  );
+  const visiblePoolItems = useMemo(() => {
+    if (activeFederated) return items;
+    return sheet ? items.filter((it) => it.sheetId === sheet.id) : [];
+  }, [activeFederated, items, sheet]);
+
+  const sheetItems = visiblePoolItems;
 
   const selectedItem = useMemo(
-    () => sheetItems.find((it) => it.id === selectedItemId) || null,
-    [sheetItems, selectedItemId]
+    () => items.find((it) => it.id === selectedItemId) || null,
+    [items, selectedItemId]
   );
 
   const selectedItemSummary = useMemo(() => {
-    if (!selectedItem || !sheet) return null;
+    if (!selectedItem) return null;
+    const targetSheet =
+      (sheets && sheets.find((s) => s.id === selectedItem.sheetId)) || sheet;
+    if (!targetSheet) return null;
     const cls = classifications.find((c) => c.id === selectedItem.classificationId);
     const type = resolveStructuralType(selectedItem, cls);
-    const ppm = sheet.pixelsPerMeter && sheet.pixelsPerMeter > 0 ? sheet.pixelsPerMeter : 50;
+    const ifcClass = selectedItem.bim?.ifcClass || componentTypeToIfcClass(type);
+    const lvl = levels?.find(
+      (l) => l.id === selectedItem.bim?.levelId || l.sheetId === selectedItem.sheetId
+    );
+    const ppm = targetSheet.pixelsPerMeter && targetSheet.pixelsPerMeter > 0 ? targetSheet.pixelsPerMeter : 50;
     const metrics = computeItemMetrics(
       selectedItem,
       ppm,
       cls?.wallHeightMeters ?? 2.8,
       cls?.defaultMemberDepthM ?? 0.15
     );
-    const parts: string[] = [];
+    const parts: string[] = [ifcClass];
+    if (lvl) parts.push(lvl.code);
     if (metrics.volumeM3 > 0) parts.push(`${metrics.volumeM3.toFixed(2)} m³`);
-    if (type === 'roofing' && metrics.areaM2 > 0) {
-      parts.push(`Slope ${metrics.areaM2.toFixed(1)} m² (${selectedItem.dimensions?.roofPitchDeg ?? 18}°)`);
-    } else if (metrics.areaM2 > 0) {
-      parts.push(`${metrics.areaM2.toFixed(1)} m²`);
-    }
-    if (metrics.wallAreaM2 > 0 && type === 'hcb-wall') {
-      parts.push(`Wall ${metrics.wallAreaM2.toFixed(1)} m²`);
-    }
-    if (metrics.openingAreaM2 > 0 && (type === 'door' || type === 'window')) {
-      parts.push(`-${metrics.openingAreaM2.toFixed(2)} m²`);
-    }
-    if (metrics.perimeterM > 0 && selectedItem.geometryType === 'linear' && type !== 'door' && type !== 'window') {
-      parts.push(`L=${metrics.perimeterM.toFixed(2)} m`);
-    }
+    else if (metrics.areaM2 > 0) parts.push(`${metrics.areaM2.toFixed(1)} m²`);
+    else if (metrics.wallAreaM2 > 0 && type === 'hcb-wall') parts.push(`Wall ${metrics.wallAreaM2.toFixed(1)} m²`);
+    else if (metrics.perimeterM > 0 && selectedItem.geometryType === 'linear') parts.push(`L=${metrics.perimeterM.toFixed(2)} m`);
     if (metrics.timesing > 1) parts.push(`×${metrics.timesing}`);
     return {
       title: selectedItem.memberMark ? `${selectedItem.memberMark} · ${selectedItem.label}` : selectedItem.label,
-      subtitle: parts.join(' · ') || type.toUpperCase(),
+      subtitle: parts.join(' · '),
       color: cls?.color || '#2563EB',
     };
-  }, [selectedItem, sheet, classifications]);
+  }, [selectedItem, sheets, sheet, classifications, levels]);
 
   // Move camera smoothly to preset around current model bounding box
   const applyCameraPreset = useCallback((preset: CameraPreset | 'focus-selected', immediate = false) => {
@@ -233,6 +272,7 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = !isSoftware;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.localClippingEnabled = true;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -605,17 +645,35 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
       ctx.builtModel = null;
     }
 
-    const built = buildStructuralSceneModel({
-      sheet,
-      classifications,
-      items,
-      filterMode,
-      showBlueprintFloor,
-      showEdges,
-      isSoftwareGl: ctx.isSoftwareGl,
-      maxAnisotropy: ctx.maxAnisotropy,
-      blueprintTexture: ctx.blueprintTexture,
-    });
+    const built =
+      activeFederated && levels && sheets
+        ? buildFederatedBimModel({
+            levels,
+            sheets,
+            classifications,
+            items,
+            filterMode,
+            showBlueprintFloor,
+            showEdges,
+            showLevelDatums,
+            isSoftwareGl: ctx.isSoftwareGl,
+            maxAnisotropy: ctx.maxAnisotropy,
+            activeSheetTexture: ctx.blueprintTexture,
+            activeSheetId: sheet?.id || null,
+            maxPhaseOrder,
+          })
+        : buildStructuralSceneModel({
+            sheet,
+            classifications,
+            items,
+            filterMode,
+            showBlueprintFloor,
+            showEdges,
+            isSoftwareGl: ctx.isSoftwareGl,
+            maxAnisotropy: ctx.maxAnisotropy,
+            blueprintTexture: ctx.blueprintTexture,
+            maxPhaseOrder,
+          });
 
     // Apply current explode factor immediately on rebuild
     built.members.forEach((entry) => {
@@ -641,9 +699,15 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
     ctx.modelGroup.add(built.root);
     ctx.builtModel = built;
 
-    applySelectionHighlight(built.members, selectedItemIdRef.current, hoveredItemIdRef.current);
+    applySelectionHighlight(
+      built.members,
+      selectedItemIdRef.current,
+      hoveredItemIdRef.current,
+      colorModeRef.current,
+      clashIdsRef.current
+    );
 
-    const activeId = sheet?.id || null;
+    const activeId = `${sheet?.id || 'none'}-${activeFederated ? 'fed' : 'single'}`;
     if (lastFittedSheetIdRef.current !== activeId) {
       lastFittedSheetIdRef.current = activeId;
       applyCameraPreset('iso', true);
@@ -652,6 +716,11 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
     }
   }, [
     sheet,
+    sheets,
+    levels,
+    activeFederated,
+    showLevelDatums,
+    maxPhaseOrder,
     classifications,
     items,
     filterMode,
@@ -661,13 +730,37 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
     applyCameraPreset,
   ]);
 
-  // Update selection & hover highlight without rebuilding geometry
+  // Update selection, hover & BIM color mode without rebuilding geometry
   useEffect(() => {
     const ctx = threeRef.current;
     if (!ctx?.builtModel) return;
-    applySelectionHighlight(ctx.builtModel.members, selectedItemId, hoveredItemId);
+    applySelectionHighlight(ctx.builtModel.members, selectedItemId, hoveredItemId, colorMode, clashItemIds);
     ctx.requestRender();
-  }, [selectedItemId, hoveredItemId]);
+  }, [selectedItemId, hoveredItemId, colorMode, clashItemIds]);
+
+  // Update live 3D Section Cut Plane (Horizontal / X / Z)
+  useEffect(() => {
+    const ctx = threeRef.current;
+    if (!ctx) return;
+    if (sectionAxis === 'off') {
+      ctx.renderer.clippingPlanes = [];
+    } else {
+      const bbox = ctx.builtModel?.stats.boundingBox;
+      const minV = bbox ? bbox.min : new THREE.Vector3(-10, -2, -10);
+      const maxV = bbox ? bbox.max : new THREE.Vector3(10, 10, 10);
+      if (sectionAxis === 'y') {
+        const cutY = THREE.MathUtils.lerp(minV.y - 0.1, maxV.y + 0.5, sectionRatio);
+        ctx.renderer.clippingPlanes = [new THREE.Plane(new THREE.Vector3(0, -1, 0), cutY)];
+      } else if (sectionAxis === 'x') {
+        const cutX = THREE.MathUtils.lerp(minV.x - 0.5, maxV.x + 0.5, sectionRatio);
+        ctx.renderer.clippingPlanes = [new THREE.Plane(new THREE.Vector3(-1, 0, 0), cutX)];
+      } else {
+        const cutZ = THREE.MathUtils.lerp(minV.z - 0.5, maxV.z + 0.5, sectionRatio);
+        ctx.renderer.clippingPlanes = [new THREE.Plane(new THREE.Vector3(0, 0, -1), cutZ)];
+      }
+    }
+    ctx.requestRender();
+  }, [sectionAxis, sectionRatio, sheet, activeFederated, items]);
 
   // Trigger render whenever explode target changes
   useEffect(() => {
@@ -732,13 +825,17 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
           <Box className="w-3.5 h-3.5 text-blue-400 shrink-0" />
           <div className="flex items-center gap-2 whitespace-nowrap">
             <span className="font-semibold">
-              {sheet ? `${sheet.sheetCode || 'Sheet'} · ${sheet.title}` : '3D Structural View'}
+              {activeFederated
+                ? `Federated BIM (${levels?.filter((l) => l.visible).length || 0} Levels)`
+                : sheet
+                ? `${sheet.sheetCode || 'Sheet'} · ${sheet.title}`
+                : '3D BIM View'}
             </span>
             <span className="text-slate-400">·</span>
             <span className="font-mono-tabular text-slate-300">
-              {sheetItems.length} {sheetItems.length === 1 ? 'member' : 'members'}
+              {sheetItems.length} {sheetItems.length === 1 ? 'element' : 'elements'}
             </span>
-            {sheet && (
+            {sheet && !activeFederated && (
               <>
                 <span className="text-slate-400 hidden md:inline">·</span>
                 <span
@@ -752,6 +849,29 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
             )}
           </div>
         </div>
+
+        {(onOpenBimWorkspace || onExportIfc) && (
+          <div className="hidden lg:flex items-center gap-1.5">
+            {onOpenBimWorkspace && (
+              <button
+                type="button"
+                onClick={onOpenBimWorkspace}
+                className="px-2.5 py-1.5 bg-slate-900/90 hover:bg-slate-800 text-slate-100 border border-slate-700 rounded-md shadow-sm text-xs font-medium whitespace-nowrap"
+              >
+                BIM Hub
+              </button>
+            )}
+            {onExportIfc && (
+              <button
+                type="button"
+                onClick={onExportIfc}
+                className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md shadow-sm text-xs font-semibold whitespace-nowrap"
+              >
+                Export IFC4
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Top-Right Selected Member Indicator & Sidebar Restore */}
@@ -883,103 +1003,240 @@ export const Structural3DViewer: React.FC<Structural3DViewerProps> = ({
         </button>
 
         {!controlsCollapsed && (
-          <div className="bg-white/95 border border-slate-300 rounded-xl shadow-lg px-3 py-2 flex flex-wrap items-center justify-center gap-2.5 text-xs">
-            {/* Camera Presets */}
-            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
-              {(['iso', 'top', 'front', 'side'] as CameraPreset[]).map((preset) => (
+          <div className="bg-white/95 border border-slate-300 rounded-xl shadow-lg px-3 py-2 flex flex-col gap-2 text-xs">
+            {/* Row 1: Camera, Scope, Disciplines, Display */}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {/* Camera Presets */}
+              <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+                {(['iso', 'top', 'front', 'side'] as CameraPreset[]).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => applyCameraPreset(preset)}
+                    className="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-700 hover:bg-white hover:text-slate-900 uppercase transition-colors whitespace-nowrap"
+                  >
+                    {preset}
+                  </button>
+                ))}
                 <button
-                  key={preset}
                   type="button"
-                  onClick={() => applyCameraPreset(preset)}
-                  className="px-2 py-1 rounded-md text-[11px] font-semibold text-slate-700 hover:bg-white hover:text-slate-900 uppercase transition-colors whitespace-nowrap"
+                  onClick={() => applyCameraPreset('iso')}
+                  title="Fit model to viewport (F)"
+                  className="p-1 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 transition-colors"
                 >
-                  {preset}
+                  <Maximize2 className="w-3.5 h-3.5" />
                 </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => applyCameraPreset('iso')}
-                title="Fit model to viewport (F)"
-                className="p-1 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 transition-colors"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
+              </div>
 
-            <div className="w-px h-5 bg-slate-200 shrink-0" />
+              {/* Multi-Storey Scope */}
+              {hasMultiLevels && (
+                <>
+                  <div className="w-px h-5 bg-slate-200 shrink-0" />
+                  <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setFederatedAllLevels(true)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap ${
+                        federatedAllLevels ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      All Levels
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFederatedAllLevels(false)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap ${
+                        !federatedAllLevels ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Active Only
+                    </button>
+                  </div>
+                </>
+              )}
 
-            {/* Structural Layer Mode */}
-            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
-              <Layers className="w-3.5 h-3.5 text-slate-500 ml-1.5 mr-0.5 shrink-0" />
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'rc-frame', label: 'RC Frame' },
-                  { id: 'envelope-mep', label: 'Walls & MEP' },
-                ] as const
-              ).map((m) => (
+              <div className="w-px h-5 bg-slate-200 shrink-0" />
+
+              {/* BIM Discipline Filter */}
+              <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+                <Layers className="w-3.5 h-3.5 text-slate-500 ml-1 mr-0.5 shrink-0" />
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'STR', label: 'STR' },
+                    { id: 'ARC', label: 'ARC' },
+                    { id: 'MEP', label: 'MEP' },
+                    { id: 'FIN', label: 'FIN' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setFilterMode(m.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      filterMode === m.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="w-px h-5 bg-slate-200 shrink-0" />
+
+              {/* Display Toggles */}
+              <div className="flex items-center gap-1">
                 <button
-                  key={m.id}
                   type="button"
-                  onClick={() => setFilterMode(m.id)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    filterMode === m.id
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => setShowBlueprintFloor((v) => !v)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors flex items-center gap-1 whitespace-nowrap ${
+                    showBlueprintFloor
+                      ? 'bg-blue-50 border-blue-200 text-blue-700'
+                      : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {m.label}
+                  <Eye className="w-3 h-3" />
+                  <span>Plan</span>
                 </button>
-              ))}
+                {activeFederated && (
+                  <button
+                    type="button"
+                    onClick={() => setShowLevelDatums((v) => !v)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                      showLevelDatums
+                        ? 'bg-blue-50 border-blue-200 text-blue-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Datums
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowEdges((v) => !v)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                    showEdges
+                      ? 'bg-slate-900 border-slate-900 text-white'
+                      : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Edges
+                </button>
+              </div>
             </div>
 
-            <div className="w-px h-5 bg-slate-200 shrink-0" />
+            {/* Row 2: Color-by-BIM, Section Cut Plane & Explode */}
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1.5 border-t border-slate-200">
+              {/* Color Mode */}
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap">Color:</span>
+                <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+                  {(
+                    [
+                      { id: 'material', label: 'Material' },
+                      { id: 'discipline', label: 'Discipline' },
+                      { id: 'phase', label: 'Phase' },
+                      { id: 'clash', label: `Clash${clashItemIds && clashItemIds.size > 0 ? ` (${clashItemIds.size})` : ''}` },
+                    ] as const
+                  ).map((cm) => (
+                    <button
+                      key={cm.id}
+                      type="button"
+                      onClick={() => setColorMode(cm.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        colorMode === cm.id
+                          ? cm.id === 'clash'
+                            ? 'bg-red-600 text-white'
+                            : 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {cm.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-            {/* Display Toggles */}
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setShowBlueprintFloor((v) => !v)}
-                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors flex items-center gap-1 whitespace-nowrap ${
-                  showBlueprintFloor
-                    ? 'bg-blue-50 border-blue-200 text-blue-700'
-                    : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Eye className="w-3 h-3" />
-                <span>Blueprint</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowEdges((v) => !v)}
-                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
-                  showEdges
-                    ? 'bg-slate-900 border-slate-900 text-white'
-                    : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Edges
-              </button>
+              <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+              {/* Live 3D Section Cut Plane */}
+              <div className="flex items-center gap-1.5">
+                <Scissors className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+                  {(['off', 'y', 'x', 'z'] as SectionCutAxis[]).map((ax) => (
+                    <button
+                      key={ax}
+                      type="button"
+                      onClick={() => setSectionAxis(ax)}
+                      className={`px-1.5 py-0.5 rounded text-[11px] font-medium uppercase whitespace-nowrap ${
+                        sectionAxis === ax
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {ax === 'off' ? 'No Cut' : ax === 'y' ? 'Plan Cut' : `${ax}-Sec`}
+                    </button>
+                  ))}
+                </div>
+                {sectionAxis !== 'off' && (
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={1}
+                    step={0.01}
+                    value={sectionRatio}
+                    onChange={(e) => setSectionRatio(parseFloat(e.target.value))}
+                    aria-label="Section cut position"
+                    className="w-20 accent-amber-500 cursor-pointer"
+                  />
+                )}
+              </div>
+
+              <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+              {/* Storey Explode Slider */}
+              <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-700 whitespace-nowrap">
+                <span>Explode</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={explodeFactor}
+                  onChange={(e) => setExplodeFactor(parseFloat(e.target.value))}
+                  className="w-16 accent-blue-600 cursor-pointer"
+                />
+                <span className="font-mono-tabular text-slate-500 w-8 text-right">
+                  {Math.round(explodeFactor * 100)}%
+                </span>
+              </label>
             </div>
 
-            <div className="w-px h-5 bg-slate-200 shrink-0" />
-
-            {/* Storey Explode Slider */}
-            <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 whitespace-nowrap">
-              <span>Explode</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.02}
-                value={explodeFactor}
-                onChange={(e) => setExplodeFactor(parseFloat(e.target.value))}
-                className="w-20 accent-blue-600 cursor-pointer"
-              />
-              <span className="font-mono-tabular text-slate-500 w-8 text-right">
-                {Math.round(explodeFactor * 100)}%
-              </span>
-            </label>
+            {/* Compact Color Legend when Discipline or Phase coloring is active */}
+            {colorMode === 'discipline' && (
+              <div className="flex items-center justify-center gap-3 pt-1 border-t border-slate-100 text-[10px] text-slate-600">
+                {Object.entries(BIM_DISCIPLINE_META).map(([code, meta]) => (
+                  <span key={code} className="flex items-center gap-1 whitespace-nowrap">
+                    <span className="w-2 h-2 rounded-sm" style={{ backgroundColor: meta.color }} />
+                    <span>{code} · {meta.label}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+            {colorMode === 'phase' && (
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1 border-t border-slate-100 text-[10px] text-slate-600">
+                {Object.entries(BIM_PHASE_META)
+                  .filter(([p]) => p !== 'Existing' && p !== 'Demolish')
+                  .map(([p, meta]) => (
+                    <span key={p} className="flex items-center gap-1 whitespace-nowrap">
+                      <span className="w-2 h-2 rounded-sm" style={{ backgroundColor: meta.color }} />
+                      <span>{meta.label}</span>
+                    </span>
+                  ))}
+              </div>
+            )}
           </div>
         )}
       </div>
