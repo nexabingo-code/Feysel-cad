@@ -1,0 +1,6 @@
+{
+  "name": "PlanMetric Takeoff",
+  "description": "AI-assisted construction quantity takeoff workspace for multi-page floor plans, scale calibration, automated room/fixture detection, and BOQ Excel export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
